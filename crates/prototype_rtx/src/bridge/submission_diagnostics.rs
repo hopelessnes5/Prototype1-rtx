@@ -148,6 +148,10 @@ impl QueryThrottleTable {
         if let Some(idx) = self.find(id) {
             self.touch_seq = self.touch_seq.wrapping_add(1);
             self.slots[idx].last_touch_seq = self.touch_seq;
+            // COM addresses can be reused after Release. Refresh metadata even
+            // when the pointer happens to match an older table entry.
+            self.slots[idx].qtype = qtype;
+            self.slots[idx].ours = ours;
             return idx;
         }
         let mut victim = 0usize;
@@ -181,13 +185,8 @@ static QUERY_TABLE: SrwLock<QueryThrottleTable> = SrwLock::new(QueryThrottleTabl
 
 unsafe fn lookup_or_probe_query(query: *mut IDirect3DQuery9) -> (D3DQUERYTYPE, bool) {
     let id = query as usize;
-    {
-        let table = QUERY_TABLE.read();
-        if let Some(idx) = table.find(id) {
-            let s = table.slots[idx];
-            return (s.qtype, s.ours);
-        }
-    }
+    // Query objects are not retained by this table. Re-read identity on every
+    // Issue so a recycled address cannot inherit an earlier object's type.
     let qtype = query_get_type(query);
     let mut device: *mut IDirect3DDevice9 = std::ptr::null_mut();
     let ours = succeeded(query_get_device(query, &mut device))
@@ -288,6 +287,30 @@ unsafe extern "system" fn on_get_data(
 #[cfg(test)]
 mod get_data_tests {
     use super::*;
+
+    #[test]
+    fn query_type_is_reprobed_when_address_is_reused() {
+        #[repr(C)]
+        struct FakeQuery { vtable: *const *mut c_void, kind: D3DQUERYTYPE }
+        extern "system" fn get_type(this: *mut c_void) -> D3DQUERYTYPE {
+            unsafe { (*this.cast::<FakeQuery>()).kind }
+        }
+        extern "system" fn get_device(_: *mut c_void, out: *mut *mut IDirect3DDevice9) -> HRESULT {
+            unsafe { *out = std::ptr::null_mut(); }
+            -1
+        }
+        let mut table = [std::ptr::null_mut::<c_void>(); 5];
+        table[3] = get_device as *mut c_void;
+        table[4] = get_type as *mut c_void;
+        let mut query = FakeQuery { vtable: table.as_ptr(), kind: D3DQUERYTYPE_OCCLUSION };
+        let ptr = (&raw mut query).cast::<IDirect3DQuery9>();
+        QUERY_TABLE.write().clear();
+        assert_eq!(unsafe { lookup_or_probe_query(ptr) }.0, D3DQUERYTYPE_OCCLUSION);
+        query.kind = D3DQUERYTYPE_OCCLUSION + 1;
+        assert_eq!(unsafe { lookup_or_probe_query(ptr) }.0, D3DQUERYTYPE_OCCLUSION + 1);
+        let state = QUERY_TABLE.read();
+        assert_eq!(state.slots[state.find(ptr as usize).unwrap()].qtype, query.kind);
+    }
 
     static NATIVE_CALLS: AtomicU32 = AtomicU32::new(0);
 

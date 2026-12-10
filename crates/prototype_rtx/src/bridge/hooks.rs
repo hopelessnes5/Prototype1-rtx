@@ -145,6 +145,8 @@ static SHADOW_RT0_WIDTH: AtomicU32 = AtomicU32::new(0);
 static SHADOW_RT0_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static SHADOW_RT0_FORMAT: AtomicU32 = AtomicU32::new(0);
 static SHADOW_RT0_USAGE: AtomicU32 = AtomicU32::new(0);
+// A cached RT0 description is only reliable while SetRenderTarget is hooked.
+static SHADOW_RT0_TRACKED: AtomicBool = AtomicBool::new(false);
 static SHADOW_DS_VALID: AtomicBool = AtomicBool::new(false);
 static SHADOW_DS_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -158,7 +160,7 @@ pub fn invalidate_shadow_render_targets() {
 
 #[inline]
 pub unsafe fn get_shadow_rt0_desc(dev: *mut IDirect3DDevice9) -> Option<D3DSURFACE_DESC> {
-    if SHADOW_RT0_VALID.load(Ordering::Acquire) {
+    if SHADOW_RT0_TRACKED.load(Ordering::Acquire) && SHADOW_RT0_VALID.load(Ordering::Acquire) {
         let mut d = D3DSURFACE_DESC::default();
         d.width = SHADOW_RT0_WIDTH.load(Ordering::Relaxed);
         d.height = SHADOW_RT0_HEIGHT.load(Ordering::Relaxed);
@@ -184,6 +186,48 @@ pub unsafe fn get_shadow_rt0_desc(dev: *mut IDirect3DDevice9) -> Option<D3DSURFA
     SHADOW_RT0_USAGE.store(d.usage, Ordering::Relaxed);
     SHADOW_RT0_VALID.store(true, Ordering::Release);
     Some(d)
+}
+
+#[cfg(test)]
+mod rt0_tracking_tests {
+    use super::*;
+
+    #[test]
+    fn untracked_render_target_is_queried_again() {
+        #[repr(C)]
+        struct Surface { vtable: *const *mut c_void, width: u32 }
+        #[repr(C)]
+        struct Device { vtable: *const *mut c_void, surface: *mut Surface, gets: u32 }
+        extern "system" fn release(_: *mut c_void) -> u32 { 1 }
+        extern "system" fn get_desc(this: *mut c_void, out: *mut D3DSURFACE_DESC) -> HRESULT {
+            unsafe { (*out).width = (*this.cast::<Surface>()).width; }
+            0
+        }
+        extern "system" fn get_rt(this: *mut c_void, _: DWORD, out: *mut *mut IDirect3DSurface9) -> HRESULT {
+            unsafe {
+                let dev = &mut *this.cast::<Device>();
+                dev.gets += 1;
+                *out = dev.surface.cast();
+            }
+            0
+        }
+        let mut surface_vtable = [std::ptr::null_mut::<c_void>(); 13];
+        surface_vtable[2] = release as *mut c_void;
+        surface_vtable[12] = get_desc as *mut c_void;
+        let mut device_vtable = [std::ptr::null_mut::<c_void>(); 39];
+        device_vtable[38] = get_rt as *mut c_void;
+        let mut surface = Surface { vtable: surface_vtable.as_ptr(), width: 320 };
+        let mut device = Device { vtable: device_vtable.as_ptr(), surface: &raw mut surface, gets: 0 };
+        let dev = (&raw mut device).cast::<IDirect3DDevice9>();
+        SHADOW_RT0_TRACKED.store(false, Ordering::Release);
+        invalidate_shadow_render_targets();
+        assert_eq!(unsafe { get_shadow_rt0_desc(dev) }.unwrap().width, 320);
+        surface.width = 640;
+        std::hint::black_box(surface.width);
+        assert_eq!(unsafe { get_shadow_rt0_desc(dev) }.unwrap().width, 640);
+        assert_eq!(device.gets, 2);
+        invalidate_shadow_render_targets();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1139,6 +1183,9 @@ unsafe extern "system" fn hooked_draw_primitive(
     count: UINT,
 ) -> HRESULT {
     let orig: DrawPrimitiveFn = std::mem::transmute(ORIG_DRAW_PRIM.load(Ordering::Acquire));
+    if dev != active_device() {
+        return orig(dev, prim_type, start, count);
+    }
     let _order = submission_order().lock();
     if DEVICE_SUSPENDED.load(Ordering::Acquire) {
         return orig(dev, prim_type, start, count);
@@ -1256,6 +1303,9 @@ unsafe extern "system" fn hooked_draw_primitive_up(
     stride: UINT,
 ) -> HRESULT {
     let orig: DrawPrimitiveUpFn = std::mem::transmute(ORIG_DRAW_PRIM_UP.load(Ordering::Acquire));
+    if dev != active_device() {
+        return orig(dev, prim_type, count, vertices, stride);
+    }
     let _order = submission_order().lock();
     if DEVICE_SUSPENDED.load(Ordering::Acquire) {
         return orig(dev, prim_type, count, vertices, stride);
@@ -1341,6 +1391,9 @@ unsafe extern "system" fn hooked_draw_indexed_primitive_up(
 ) -> HRESULT {
     let orig: DrawIndexedPrimitiveUpFn =
         std::mem::transmute(ORIG_DRAW_INDEXED_UP.load(Ordering::Acquire));
+    if dev != active_device() {
+        return orig(dev, prim_type, min, vertex_count, count, indices, format, vertices, stride);
+    }
     let _order = submission_order().lock();
     if DEVICE_SUSPENDED.load(Ordering::Acquire) {
         return orig(dev, prim_type, min, vertex_count, count, indices, format, vertices, stride);
@@ -1611,85 +1664,244 @@ pub fn on_frame_begin(dev: *mut IDirect3DDevice9) {
     render_performance_frame(texture_bridge_capture_active());
 }
 
-pub unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
+const CORE_DEVICE_METHODS: usize = 6;
+type CoreMethod<'a> = (&'static str, usize, *mut c_void, &'a AtomicPtr<c_void>);
+
+struct CoreDeviceHooks {
+    targets: [usize; CORE_DEVICE_METHODS],
+    created: usize,
+    enabled: usize,
+}
+
+impl CoreDeviceHooks {
+    const EMPTY: Self = Self {
+        targets: [0; CORE_DEVICE_METHODS],
+        created: 0,
+        enabled: 0,
+    };
+
+    fn install(
+        &mut self,
+        methods: &[CoreMethod<'_>; CORE_DEVICE_METHODS],
+        mut create: impl FnMut(&str, *mut c_void, *mut c_void, &mut *mut c_void) -> bool,
+        mut enable: impl FnMut(&str, *mut c_void) -> bool,
+        mut remove: impl FnMut(&str, *mut c_void) -> bool,
+    ) -> bool {
+        let targets = methods.map(|(_, target, _, _)| target);
+        for (i, &target) in targets.iter().enumerate() {
+            if target == 0 || targets[..i].contains(&target) {
+                log_msg!("[HOOKS] Invalid D3D9 target for {} at {:#X}\n", methods[i].0, target);
+                return false;
+            }
+        }
+        if self.created != 0 && targets != self.targets {
+            log_msg!("[HOOKS] D3D9 device method addresses changed during installation\n");
+            return false;
+        }
+        self.targets = targets;
+        // Publish every trampoline before enabling any detour. If an enable fails, any
+        // detour already entered can keep forwarding while the device stays unpublished.
+        for &(name, target, detour, original) in &methods[self.created..] {
+            let mut trampoline = std::ptr::null_mut();
+            if !create(name, target as *mut c_void, detour, &mut trampoline) {
+                // Creation finishes before any enable is attempted. Remove only our
+                // disabled hooks, and retain the tracked prefix if removal itself fails.
+                for &(name, target, _, original) in methods[..self.created].iter().rev() {
+                    if !remove(name, target as *mut c_void) {
+                        return false;
+                    }
+                    original.store(std::ptr::null_mut(), Ordering::Release);
+                    self.created -= 1;
+                }
+                *self = Self::EMPTY;
+                return false;
+            }
+            original.store(trampoline, Ordering::Release);
+            self.created += 1;
+        }
+        for &(name, target, _, _) in &methods[self.enabled..] {
+            if !enable(name, target as *mut c_void) {
+                return false;
+            }
+            self.enabled += 1;
+        }
+        true
+    }
+}
+
+
+#[cfg(test)]
+mod core_device_hook_tests {
+    use super::*;
+
+    fn test_methods(
+        originals: &[AtomicPtr<c_void>; CORE_DEVICE_METHODS],
+        first_target: usize,
+    ) -> [CoreMethod<'_>; CORE_DEVICE_METHODS] {
+        std::array::from_fn(|i| {
+            let name = if i == CORE_DEVICE_METHODS - 1 { "Present" } else { "Render" };
+            (name, first_target + i, std::ptr::null_mut(), &originals[i])
+        })
+    }
+
+    #[test]
+    fn create_failure_removes_disabled_hooks_and_allows_a_different_device() {
+        let originals = std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut()));
+        let methods = test_methods(&originals, 1);
+        let mut state = CoreDeviceHooks::EMPTY;
+        let mut removed = Vec::new();
+        assert!(!state.install(
+            &methods,
+            |name, target, _, out| {
+                *out = target;
+                name != "Present"
+            },
+            |_, _| panic!("enabled before all creates"),
+            |_, target| {
+                removed.push(target as usize);
+                true
+            },
+        ));
+        assert_eq!(removed, (1..CORE_DEVICE_METHODS).rev().collect::<Vec<_>>());
+        assert!(originals.iter().all(|original| original.load(Ordering::Acquire).is_null()));
+        assert!(state.install(
+            &test_methods(&originals, 10),
+            |_, target, _, out| {
+                *out = target;
+                true
+            },
+            |_, _| true,
+            |_, _| panic!("removed a hook on success"),
+        ));
+        assert_eq!(originals[0].load(Ordering::Acquire) as usize, 10);
+    }
+
+    #[test]
+    fn rejects_invalid_targets_before_creating_hooks() {
+        let originals = std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut()));
+        let methods = test_methods(&originals, 1);
+        let mut state = CoreDeviceHooks::EMPTY;
+        for invalid in [0, methods[0].1] {
+            let mut invalid_methods = methods;
+            invalid_methods[CORE_DEVICE_METHODS - 1].1 = invalid;
+            assert!(!state.install(
+                &invalid_methods,
+                |_, _, _, _| panic!("created with an invalid target"),
+                |_, _| panic!("enabled with an invalid target"),
+                |_, _| panic!("removed a hook without creating it"),
+            ));
+        }
+    }
+
+    #[test]
+    fn retries_present_failure_without_replacing_existing_trampolines() {
+        let originals = std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut()));
+        let methods = test_methods(&originals, 1);
+        let mut state = CoreDeviceHooks::EMPTY;
+        let mut enabled = Vec::new();
+        assert!(!state.install(
+            &methods,
+            |_, target, _, out| {
+                *out = target;
+                true
+            },
+            |name, target| {
+                assert!(originals.iter().all(|original| !original.load(Ordering::Acquire).is_null()));
+                enabled.push(target as usize);
+                name != "Present"
+            },
+            |_, _| panic!("removed after enable was attempted"),
+        ));
+        assert_eq!(enabled, (1..=CORE_DEVICE_METHODS).collect::<Vec<_>>());
+
+        assert!(!state.install(
+            &test_methods(&originals, 10),
+            |_, _, _, _| panic!("replaced a live trampoline"),
+            |_, _| panic!("enabled a different target group"),
+            |_, _| panic!("removed a live trampoline"),
+        ));
+        assert!(state.install(
+            &methods,
+            |_, _, _, _| panic!("recreated an original"),
+            |name, target| {
+                assert_eq!(name, "Present");
+                assert_eq!(target as usize, CORE_DEVICE_METHODS);
+                true
+            },
+            |_, _| panic!("removed a live trampoline"),
+        ));
+        for (i, original) in originals.iter().enumerate() {
+            assert_eq!(original.load(Ordering::Acquire) as usize, i + 1);
+        }
+    }
+}
+
+static CORE_DEVICE_HOOKS: SrwLock<CoreDeviceHooks> = SrwLock::new(CoreDeviceHooks::EMPTY);
+
+pub(crate) unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
     if HOOKS_INSTALLED.load(Ordering::Acquire) {
         return true;
     }
     if dev.is_null() {
         return false;
     }
+    let table = com_vtable(dev.cast());
+    if table.is_null() {
+        return false;
+    }
+    let methods: [CoreMethod<'_>; CORE_DEVICE_METHODS] = [
+        ("Reset", 16, hooked_reset as *mut c_void, &ORIG_RESET),
+        ("DrawPrimitive", 81, hooked_draw_primitive as *mut c_void, &ORIG_DRAW_PRIM),
+        ("DrawIndexedPrimitive", 82, hooked_draw_indexed_primitive as *mut c_void, &ORIG_DRAW_INDEXED),
+        ("DrawPrimitiveUP", 83, hooked_draw_primitive_up as *mut c_void, &ORIG_DRAW_PRIM_UP),
+        ("DrawIndexedPrimitiveUP", 84, hooked_draw_indexed_primitive_up as *mut c_void, &ORIG_DRAW_INDEXED_UP),
+        ("Present", 17, crate::hooked_present as *mut c_void, &crate::ORIG_PRESENT),
+    ]
+    .map(|(name, index, detour, original)| (name, *table.add(index) as usize, detour, original));
+    if !CORE_DEVICE_HOOKS.write().install(
+        &methods,
+        |name, target, detour, original| {
+            crate::ffi::minhook::create_tracked(name, target, detour, original) == MH_OK
+        },
+        |name, target| crate::ffi::minhook::enable_tracked(name, target) == MH_OK,
+        |name, target| {
+            let status = MH_RemoveHook(target);
+            crate::ffi::minhook::report_stage(name, "REMOVE", target, status);
+            status == MH_OK
+        },
+    ) {
+        return false;
+    }
+
     {
         let mut st = STATE.write();
         st.mat_world = matrix::identity();
         st.mat_view = matrix::identity();
         st.mat_proj = matrix::identity();
+        st.device_hooks = methods.iter().map(|&(_, target, _, _)| target).collect();
     }
     refresh_target(dev);
     initialize_texture_bridge();
-
-    let table = com_vtable(dev.cast());
-    let specs: [(usize, *mut c_void, &AtomicPtr<c_void>); 5] = [
-        (16, hooked_reset as *mut c_void, &ORIG_RESET),
-        (81, hooked_draw_primitive as *mut c_void, &ORIG_DRAW_PRIM),
-        (
-            82,
-            hooked_draw_indexed_primitive as *mut c_void,
-            &ORIG_DRAW_INDEXED,
-        ),
-        (
-            83,
-            hooked_draw_primitive_up as *mut c_void,
-            &ORIG_DRAW_PRIM_UP,
-        ),
-        (
-            84,
-            hooked_draw_indexed_primitive_up as *mut c_void,
-            &ORIG_DRAW_INDEXED_UP,
-        ),
-    ];
-    let names = ["Reset", "DrawPrimitive", "DrawIndexedPrimitive", "DrawPrimitiveUP", "DrawIndexedPrimitiveUP"];
-    let mut created: Vec<(*mut c_void, &str, &AtomicPtr<c_void>)> = Vec::with_capacity(specs.len());
-    for ((index, detour, slot), name) in specs.into_iter().zip(names) {
-        let address = *table.add(index);
-        let mut orig: *mut c_void = std::ptr::null_mut();
-        if crate::ffi::minhook::create_tracked(name, address, detour, &mut orig) != MH_OK {
-            for (addr, _, original) in created {
-                MH_RemoveHook(addr);
-                original.store(std::ptr::null_mut(), Ordering::Release);
-            }
-            log_msg!("[HOOKS] ROLLBACK D3D9 device detours after create failure\n");
-            return false;
-        }
-        slot.store(orig, Ordering::Release);
-        created.push((address, name, slot));
-    }
-    for &(address, name, _) in &created {
-        if crate::ffi::minhook::enable_tracked(name, address) != MH_OK {
-            for &(addr, _, original) in &created {
-                MH_DisableHook(addr);
-                MH_RemoveHook(addr);
-                original.store(std::ptr::null_mut(), Ordering::Release);
-            }
-            log_msg!("[HOOKS] ROLLBACK D3D9 device detours after enable failure\n");
-            return false;
-        }
-    }
-    STATE.write().device_hooks = created.into_iter().map(|(p, _, _)| p as usize).collect();
-    HOOKS_INSTALLED.store(true, Ordering::Release);
     initialize_particle_probe(dev);
     let query_observation = initialize_submission_diagnostics(dev);
     initialize_particle_query_replay(dev);
     initialize_vertex_range_guard(dev);
-    configure_depth_batching(query_observation && install_depth_boundaries(dev));
+    let boundaries_installed = query_observation && install_depth_boundaries(dev);
+    SHADOW_RT0_TRACKED.store(boundaries_installed, Ordering::Release);
+    invalidate_shadow_render_targets();
+    configure_depth_batching(boundaries_installed);
     warmup_texture_bridge_effects(dev);
     crate::overlay::imgui_menu::initialize_overlay(dev);
+    HOOKS_INSTALLED.store(true, Ordering::Release);
     log_msg!("[Prototype1-rtx] Active: Engine Camera + Material Routing v60 (Smart 360° + Remix API 1.0.0 + Stage 0 Static FFP Bypass + TTF Overlay)\n");
     true
 }
 
 pub unsafe fn uninstall_hooks() {
+    SHADOW_RT0_TRACKED.store(false, Ordering::Release);
     crate::overlay::imgui_menu::shutdown_overlay();
     MH_DisableHook(MH_ALL_HOOKS);
+    crate::bridge::sky_reader_client::shutdown_sky_reader();
     reset_api_lights();
     reset_api_atmosphere();
     reset_api_camera();
@@ -1701,6 +1913,7 @@ pub unsafe fn uninstall_hooks() {
     shutdown_particle_query_replay();
     shutdown_submission_diagnostics();
     MH_RemoveHook(MH_ALL_HOOKS);
+    *CORE_DEVICE_HOOKS.write() = CoreDeviceHooks::EMPTY;
     STATE.write().device_hooks.clear();
     HOOKS_INSTALLED.store(false, Ordering::Release);
 }

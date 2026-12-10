@@ -61,7 +61,9 @@ static ORIG_PRESENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CREATE_DEVICE_TARGETS: crate::sync::SrwLock<Vec<(usize, usize)>> =
     crate::sync::SrwLock::new(Vec::new());
 static ENGINE_DEVICE_SLOT: AtomicPtr<*mut IDirect3DDevice9> = AtomicPtr::new(std::ptr::null_mut());
-static LAST_ENGINE_DEVICE_ATTEMPT: AtomicPtr<IDirect3DDevice9> = AtomicPtr::new(std::ptr::null_mut());
+static DEVICE_INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LAST_ENGINE_DEVICE_ATTEMPT: crate::sync::SrwLock<(usize, u32)> =
+    crate::sync::SrwLock::new((0, 0));
 static ORIG_CREATE_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_D3D_CREATE9: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -129,27 +131,19 @@ unsafe extern "system" fn hooked_present(
     S_OK
 }
 
-unsafe fn hook_present_from_real_device(p_dev: *mut IDirect3DDevice9) {
-    if p_dev.is_null() || !ORIG_PRESENT.load(Ordering::Acquire).is_null() {
-        return;
-    }
-    let present_addr = *com_vtable(p_dev.cast()).add(17);
-    install_d3d_hook("IDirect3DDevice9::Present", present_addr,
-        hooked_present as *mut c_void, &ORIG_PRESENT);
-}
-
 unsafe fn on_device_created(p_dev: *mut IDirect3DDevice9) {
     if p_dev.is_null() || !active_device().is_null() {
         return;
     }
-    if G_DEVICE.compare_exchange(std::ptr::null_mut(), p_dev, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    // Factory and world-render recovery can arrive together. Reentry just leaves the game native.
+    let Ok(_install) = DEVICE_INSTALL.try_lock() else { return };
+    if !active_device().is_null() {
         return;
     }
-    log_msg!("[PROTO-RTX] Captured real D3D9 Device: {:p}\n", p_dev);
     if install_hooks(p_dev) {
-        hook_present_from_real_device(p_dev);
+        G_DEVICE.store(p_dev, Ordering::Release);
+        log_msg!("[PROTO-RTX] Captured real D3D9 Device: {:p}\n", p_dev);
     } else {
-        let _ = G_DEVICE.compare_exchange(p_dev, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
         log_msg!("[V22] Device hook installation failed\n");
     }
 }
@@ -186,8 +180,14 @@ pub(crate) fn recover_device_on_world_render() {
         executable.then_some(device)
     }) };
     let Ok(Some(device)) = device else { return };
-    if LAST_ENGINE_DEVICE_ATTEMPT.swap(device, Ordering::AcqRel) == device {
-        return;
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        let now = unsafe { GetTickCount() };
+        let mut last = LAST_ENGINE_DEVICE_ATTEMPT.write();
+        if last.0 == device as usize && now.wrapping_sub(last.1) < 1000 {
+            return;
+        }
+        *last = (device as usize, now);
     }
     log_msg!("[HOOKS] RECOVER device {:p} from engine slot on world render\n", device);
     unsafe { on_device_created(device) };
