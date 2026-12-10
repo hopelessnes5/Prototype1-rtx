@@ -5,7 +5,7 @@
 use crate::engine::identity::{identify_remix_bridge, ptr_in_module, RemixBridgeIdentity};
 use crate::ffi::remix_api::{
     PfnInitializeLibrary, RemixApiCameraInfo, RemixApiCapabilities, RemixApiColorGradeEXT,
-    RemixApiExtensions, RemixApiInitializeLibraryInfo, RemixApiInterface, RemixApiLightHandle,
+    RemixApiExtensions, RemixApiInitializeLibraryInfo, RemixApiInterface, RemixApiInterfaceBuffer, RemixApiLightHandle,
     RemixApiLightInfo, REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION, REMIXAPI_ERROR_CODE_SUCCESS,
     REMIXAPI_STRUCT_TYPE_INITIALIZE_LIBRARY_INFO, REMIXAPI_VERSION_1_0_0,
     REMIXAPI_VERSION_LEGACY_0_1000_0,
@@ -320,17 +320,17 @@ pub fn ensure_connected() -> bool {
         _ => &[REMIXAPI_VERSION_1_0_0, REMIXAPI_VERSION_LEGACY_0_1000_0],
     };
 
-    let mut api = RemixApiInterface::default();
+    let mut buffer = RemixApiInterfaceBuffer::default();
     let mut status = REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION;
     let mut chosen_version = 0u64;
     for &ver in versions {
-        api = RemixApiInterface::default();
+        buffer = RemixApiInterfaceBuffer::default();
         let info = RemixApiInitializeLibraryInfo {
             s_type: REMIXAPI_STRUCT_TYPE_INITIALIZE_LIBRARY_INFO,
             p_next: std::ptr::null_mut(),
             version: ver,
         };
-        status = unsafe { initialize(&info, &mut api) };
+        status = unsafe { initialize(&info, std::ptr::addr_of_mut!(buffer).cast()) };
         if status == REMIXAPI_ERROR_CODE_SUCCESS {
             chosen_version = ver;
             break;
@@ -340,6 +340,7 @@ pub fn ensure_connected() -> bool {
         }
     }
 
+    let api = buffer.interface;
     let Some(set_cfg) = api.set_config_variable else {
         log_msg!(
             "[V58-REMIX-API] InitializeLibrary failed status={} setConfig=0 attempt={}\n",

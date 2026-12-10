@@ -422,6 +422,58 @@ impl Default for RemixApiInterface {
     }
 }
 
+/// Receive space for known extended bridge tables. Only the 41-slot prefix is used.
+/// A future bridge with more than 64 slots would need a larger buffer or a sized API.
+#[repr(C)]
+pub struct RemixApiInterfaceBuffer {
+    pub interface: RemixApiInterface,
+    reserved: [*mut c_void; 23],
+}
+
+impl Default for RemixApiInterfaceBuffer {
+    fn default() -> Self {
+        Self {
+            interface: RemixApiInterface::default(),
+            reserved: [std::ptr::null_mut(); 23],
+        }
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<RemixApiInterfaceBuffer>() == 64 * std::mem::size_of::<*mut c_void>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(RemixApiInterfaceBuffer, reserved) == std::mem::size_of::<RemixApiInterface>()
+);
+
+#[cfg(test)]
+mod interface_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn extended_bridge_table_fits_and_preserves_core_slots() {
+        unsafe extern "system" fn fake_set(_: *const c_char, _: *const c_char) -> RemixApiErrorCode {
+            0
+        }
+        unsafe extern "system" fn fake_init(
+            _: *const RemixApiInitializeLibraryInfo,
+            table: *mut RemixApiInterface,
+        ) -> RemixApiErrorCode {
+            (*table).set_config_variable = Some(fake_set);
+            for slot in 41..46 {
+                table.cast::<*mut c_void>().add(slot).write(std::ptr::dangling_mut::<c_void>());
+            }
+            0
+        }
+        let mut buffer = RemixApiInterfaceBuffer::default();
+        let initialize: PfnInitializeLibrary = fake_init;
+        assert_eq!(unsafe { initialize(std::ptr::null(), std::ptr::addr_of_mut!(buffer).cast()) }, 0);
+        assert!(buffer.interface.set_config_variable.is_some());
+        assert!(buffer.reserved[..5].iter().all(|p| !p.is_null()));
+        assert!(buffer.reserved[5..].iter().all(|p| p.is_null()));
+    }
+}
+
 /// Optional Remix Plus API 1.0.0 named exports probed dynamically via `GetProcAddress`.
 #[derive(Clone, Copy, Default)]
 pub struct RemixApiExtensions {
