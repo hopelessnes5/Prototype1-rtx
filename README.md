@@ -19,7 +19,6 @@ The current source-based documentation is in Russian:
 
 ## Credits
 
-- [hopelessnes5](https://github.com/hopelessnes5/) — PBR materials.
 - [RTX Remix Plus](https://github.com/RemixProjGroup/dxvk-remix) — extended Remix runtime and API bridge.
 - [NVIDIA RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix) — rendering platform and toolkit.
 - [PrototypeFix](https://www.nexusmods.com/prototype/mods/52) by emoose — game fixes and ASI loader.

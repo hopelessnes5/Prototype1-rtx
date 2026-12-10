@@ -18,7 +18,6 @@
 
 ## Благодарности
 
-- [hopelessnes5](https://github.com/hopelessnes5/) — PBR-материалы.
 - [RTX Remix Plus](https://github.com/RemixProjGroup/dxvk-remix) — расширенный runtime и мост Remix API.
 - [NVIDIA RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix) — платформа рендеринга и инструментарий.
 - [PrototypeFix](https://www.nexusmods.com/prototype/mods/52), автор emoose — исправления игры и ASI-загрузчик.
