@@ -18,7 +18,7 @@
 
 ### Границы совместимости
 
-В исходной документации [`ENGINE_NOTES.md`](ENGINE_NOTES.md) приведены SHA-256 и RVA двух эталонных сборок `prototypeenginef.dll` (18E4 и D331). Эти данные полезны для идентификации эталонов, но наличие matching hash в текущей установленной игре здесь не проверялось. Иные версии зависят от совпадения сигнатур и проверок вызовов. Будущие изменения кода игры могут привести к отсутствию или неоднозначности совпадений; тогда соответствующие хуки не должны считаться установленными.
+В [`identity.rs`](../crates/prototype_rtx/src/engine/identity.rs) указаны SHA-256 двух эталонных сборок `prototypeenginef.dll`: `18E4219525509CCB2E5F0D81D4BCA2CC41C113F9D261CC6DCC8937CE2E56A84B` и `D331BE205BDDE99897952EE88261AB7E63C5C65E36A4660E2A367886A3537071`. Это идентификаторы референсов; соответствие установленной игре здесь не проверялось. Другие версии зависят от совпадения сигнатур и проверок вызовов. При отсутствии или неоднозначности совпадений соответствующие хуки не должны считаться установленными.
 
 ## Камера движка и камера Remix
 
@@ -34,7 +34,7 @@
 
 ## Engine lights и прямые источники Remix
 
-[`lights.rs`](../crates/prototype_rtx/src/engine/lights.rs) перехватывает `LightingManager::CollectFrameLights`. После оригинального вызова он читает списки света из manager и поля `pure3d::Light`: type, enabled, RGB, intensity, мировые position/forward/up/right, attenuation range и cone angles. Чтения защищены проверками/SEH и фильтрацией значений. Layout описан в комментариях исходника и в [`ENGINE_NOTES.md`](ENGINE_NOTES.md); offsets зависят от совместимости layout с конкретной сборкой.
+[`lights.rs`](../crates/prototype_rtx/src/engine/lights.rs) перехватывает `LightingManager::CollectFrameLights`. После оригинального вызова он читает списки света из manager и поля `pure3d::Light`: type, enabled, RGB, intensity, мировые position/forward/up/right, attenuation range и cone angles. Чтения защищены проверками/SEH и фильтрацией значений. Layout описан в комментариях исходника; offsets зависят от совместимости layout с конкретной сборкой.
 
 [`api_lights.rs`](../crates/prototype_rtx/src/bridge/api_lights.rs) выбирает снимок света кадра и создаёт/обновляет/удаляет Remix light handles через `CreateLight`, `DrawLightInstance` и `DestroyLight`. Решения по отбору/идентификации и приоритетам находятся в [`api_lights_policy.rs`](../crates/prototype_rtx/src/policy/api_lights_policy.rs). Настройки `ApiLightsMaxCount`, радиусы, intensity/color scales и опциональное подавление native additive light pass задаются в [`prototype_rtx.ini`](../configs/prototype_rtx.ini). Конфигурация по умолчанию включает API lights; это не доказывает, что в конкретном кадре были найдены пригодные engine lights или что они видны в трассируемой сцене.
 
