@@ -4,8 +4,8 @@
 // Releasing a D3D9 texture / IB / VB on the exact same frame it was submitted causes flickering
 // geometry (roads, vehicle bodies, facades) because the bridge drains command buffers
 // asynchronously. Holding evicted handles for `DEFAULT_RETIRE_DELAY_FRAMES` (5 frames) before
-// calling `IUnknown::Release()` guarantees GPU/bridge completion while keeping VRAM strictly
-// bounded.
+// calling `IUnknown::Release()` reduces the chance of releasing resources too early. A frame
+// delay alone does not prove that the GPU or bridge has finished using them.
 
 use crate::bridge::facade_glow::{facade_glow_vram_stats, trim_stale_facade_glow};
 use crate::bridge::particle_atlas::{particle_atlas_vram_stats, trim_stale_particle_atlases};
@@ -67,13 +67,51 @@ impl PluginVramSnapshot {
     }
 }
 
+/// Treat frame counters up to half the u32 range ahead as future timestamps, including wraparound.
+#[inline]
+pub const fn is_frame_age_stale(
+    current_frame: u32,
+    last_used_frame: u32,
+    max_idle_frames: u32,
+) -> bool {
+    let age = current_frame.wrapping_sub(last_used_frame);
+    (age as i32) > 0 && age >= max_idle_frames
+}
+
+#[inline]
+pub const fn effective_retire_base_frame(caller_frame: u32, global_frame: u32) -> u32 {
+    if (global_frame.wrapping_sub(caller_frame) as i32) > 0 {
+        global_frame
+    } else {
+        caller_frame
+    }
+}
+
+#[cfg(test)]
+mod frame_age_tests {
+    use super::{effective_retire_base_frame, is_frame_age_stale};
+
+    #[test]
+    fn frame_age_handles_future_timestamps_and_counter_wrap() {
+        assert!(!is_frame_age_stale(100, 101, 5));
+        assert!(!is_frame_age_stale(104, 100, 5));
+        assert!(is_frame_age_stale(105, 100, 5));
+        assert!(is_frame_age_stale(3, u32::MAX - 2, 5));
+        assert!(!is_frame_age_stale(u32::MAX - 2, 3, 5));
+        assert_eq!(effective_retire_base_frame(100, 105), 105);
+        assert_eq!(effective_retire_base_frame(105, 100), 105);
+        assert_eq!(effective_retire_base_frame(u32::MAX - 2, 3), 3);
+    }
+}
+
 /// Schedules a COM pointer for release once `current_frame` advances by `delay_frames`.
 /// Ownership of one COM reference transfers into this queue.
 pub unsafe fn defer_com_release<T>(ptr: *mut T, current_frame: u32, delay_frames: u32) {
     if ptr.is_null() {
         return;
     }
-    let retire_after = current_frame.wrapping_add(delay_frames.max(1));
+    let base = effective_retire_base_frame(current_frame, CURRENT_FRAME.load(Ordering::Relaxed));
+    let retire_after = base.wrapping_add(delay_frames.max(1));
     RETIRE_QUEUE.write().push_back(RetiredEntry {
         retire_after_frame: retire_after,
         ptr: ptr as usize,

@@ -946,6 +946,32 @@ unsafe extern "system" fn hooked_set_tss(
     hr
 }
 
+unsafe fn install_guard_hook(
+    addr: *mut c_void,
+    detour: *mut c_void,
+    orig_store: &AtomicPtr<c_void>,
+    addr_store: &AtomicPtr<c_void>,
+) -> bool {
+    let installed = addr_store.load(Ordering::Acquire);
+    if !installed.is_null() {
+        return installed == addr;
+    }
+
+    let mut original = std::ptr::null_mut();
+    if MH_CreateHook(addr, detour, &mut original) != MH_OK {
+        return false;
+    }
+    // As soon as MinHook enables the patch, any device sharing this target can enter.
+    orig_store.store(original, Ordering::Release);
+    if MH_EnableHook(addr) != MH_OK {
+        MH_RemoveHook(addr);
+        orig_store.store(std::ptr::null_mut(), Ordering::Release);
+        return false;
+    }
+    addr_store.store(addr, Ordering::Release);
+    true
+}
+
 pub unsafe fn initialize_vertex_range_guard(device: *mut IDirect3DDevice9) -> bool {
     if INITIALIZED.load(Ordering::Acquire) {
         return WATCHED_DEVICE.load(Ordering::Acquire) == device;
@@ -956,40 +982,28 @@ pub unsafe fn initialize_vertex_range_guard(device: *mut IDirect3DDevice9) -> bo
     WATCHED_DEVICE.store(device, Ordering::Release);
 
     let table = com_vtable(device.cast());
-    let create_vb_addr = *table.add(26);
-    let create_ib_addr = *table.add(27);
-    let mut orig_vb: *mut c_void = std::ptr::null_mut();
-    let mut orig_ib: *mut c_void = std::ptr::null_mut();
-    let ok_vb = MH_CreateHook(create_vb_addr, hooked_create_vb as *mut c_void, &mut orig_vb) == MH_OK
-        && MH_EnableHook(create_vb_addr) == MH_OK;
-    if ok_vb {
-        ORIG_CREATE_VB.store(orig_vb, Ordering::Release);
-        CREATE_VB_ADDR.store(create_vb_addr, Ordering::Release);
-    }
-    let ok_ib = MH_CreateHook(create_ib_addr, hooked_create_ib as *mut c_void, &mut orig_ib) == MH_OK
-        && MH_EnableHook(create_ib_addr) == MH_OK;
-    if ok_ib {
-        ORIG_CREATE_IB.store(orig_ib, Ordering::Release);
-        CREATE_IB_ADDR.store(create_ib_addr, Ordering::Release);
-    }
 
-    // V59 Option A: Hook SetVertexDeclaration (87), SetIndices (104), SetStreamSource (100),
-    // and SetTextureStageState (67) for zero-Get* shadow tracking.
     let hook_slot = |slot: usize,
                      detour: *mut c_void,
                      orig_store: &AtomicPtr<c_void>,
                      addr_store: &AtomicPtr<c_void>|
      -> bool {
-        let addr = *table.add(slot);
-        let mut orig: *mut c_void = std::ptr::null_mut();
-        if MH_CreateHook(addr, detour, &mut orig) == MH_OK && MH_EnableHook(addr) == MH_OK {
-            orig_store.store(orig, Ordering::Release);
-            addr_store.store(addr, Ordering::Release);
-            true
-        } else {
-            false
-        }
+        install_guard_hook(*table.add(slot), detour, orig_store, addr_store)
     };
+    let ok_vb = hook_slot(
+        26,
+        hooked_create_vb as *mut c_void,
+        &ORIG_CREATE_VB,
+        &CREATE_VB_ADDR,
+    );
+    let ok_ib = hook_slot(
+        27,
+        hooked_create_ib as *mut c_void,
+        &ORIG_CREATE_IB,
+        &CREATE_IB_ADDR,
+    );
+    // V59 Option A: Hook SetVertexDeclaration (87), SetIndices (104), SetStreamSource (100),
+    // and SetTextureStageState (67) for zero-Get* shadow tracking.
     let ok_decl = hook_slot(
         87,
         hooked_set_vertex_declaration as *mut c_void,
@@ -1059,31 +1073,27 @@ pub unsafe fn initialize_vertex_range_guard(device: *mut IDirect3DDevice9) -> bo
             } else if !replay_lock.is_null() && lock_addr == replay_lock {
                 set_index_buffer_lock_observer(Some(on_replay_ib_lock));
                 ib_lock_ready = true;
-            } else {
-                let mut orig_l: *mut c_void = std::ptr::null_mut();
-                if MH_CreateHook(lock_addr, hooked_ib_lock as *mut c_void, &mut orig_l) == MH_OK
-                    && MH_EnableHook(lock_addr) == MH_OK
-                {
-                    ORIG_IB_LOCK.store(orig_l, Ordering::Release);
-                    IB_LOCK_ADDR.store(lock_addr, Ordering::Release);
-                    OWNS_IB_LOCK_HOOK.store(true, Ordering::Release);
-                    ib_lock_ready = true;
-                }
+            } else if install_guard_hook(
+                lock_addr,
+                hooked_ib_lock as *mut c_void,
+                &ORIG_IB_LOCK,
+                &IB_LOCK_ADDR,
+            ) {
+                OWNS_IB_LOCK_HOOK.store(true, Ordering::Release);
+                ib_lock_ready = true;
             }
 
             if !probe_unlock.is_null() && unlock_addr == probe_unlock {
                 need_probe_unlock = true;
                 ib_unlock_ready = true;
-            } else {
-                let mut orig_u: *mut c_void = std::ptr::null_mut();
-                if MH_CreateHook(unlock_addr, hooked_ib_unlock as *mut c_void, &mut orig_u) == MH_OK
-                    && MH_EnableHook(unlock_addr) == MH_OK
-                {
-                    ORIG_IB_UNLOCK.store(orig_u, Ordering::Release);
-                    IB_UNLOCK_ADDR.store(unlock_addr, Ordering::Release);
-                    OWNS_IB_UNLOCK_HOOK.store(true, Ordering::Release);
-                    ib_unlock_ready = true;
-                }
+            } else if install_guard_hook(
+                unlock_addr,
+                hooked_ib_unlock as *mut c_void,
+                &ORIG_IB_UNLOCK,
+                &IB_UNLOCK_ADDR,
+            ) {
+                OWNS_IB_UNLOCK_HOOK.store(true, Ordering::Release);
+                ib_unlock_ready = true;
             }
 
             if need_probe_lock || need_probe_unlock {
@@ -1125,7 +1135,9 @@ pub unsafe fn trim_stale_vertex_range_buffers(current_frame: u32, max_idle_frame
     let stale_ibs: Vec<SanitizedIbKey> = st
         .sanitized_ibs
         .iter()
-        .filter(|(_, e)| current_frame.wrapping_sub(e.last_used_frame) >= max_idle_frames)
+        .filter(|(_, e)| {
+            crate::bridge::vram_guard::is_frame_age_stale(current_frame, e.last_used_frame, max_idle_frames)
+        })
         .map(|(k, _)| *k)
         .collect();
     for k in stale_ibs {
@@ -1138,7 +1150,9 @@ pub unsafe fn trim_stale_vertex_range_buffers(current_frame: u32, max_idle_frame
     let stale_vbs: Vec<(usize, u32, u32)> = st
         .padded_vbs
         .iter()
-        .filter(|(_, e)| current_frame.wrapping_sub(e.last_used_frame) >= max_idle_frames)
+        .filter(|(_, e)| {
+            crate::bridge::vram_guard::is_frame_age_stale(current_frame, e.last_used_frame, max_idle_frames)
+        })
         .map(|(k, _)| *k)
         .collect();
     for k in stale_vbs {

@@ -80,7 +80,9 @@ pub unsafe fn trim_stale_particle_atlases(current_frame: u32, max_idle_frames: u
     let mut state = STATE.write();
     let mut freed = 0u32;
     for e in &mut state.entries {
-        if !e.source.is_null() && current_frame.wrapping_sub(e.last_use) >= max_idle_frames {
+        if !e.source.is_null()
+            && crate::bridge::vram_guard::is_frame_age_stale(current_frame, e.last_use, max_idle_frames)
+        {
             e.clear_deferred(current_frame);
             freed += 1;
         }
@@ -154,7 +156,9 @@ pub unsafe fn prepare_premultiplied_atlas(
             bytes += ((d.width + 3) / 4) * ((d.height + 3) / 4) * 16;
         }
         for e in &mut state.entries {
-            if !e.source.is_null() && frame.wrapping_sub(e.last_use) > 600 {
+            if !e.source.is_null()
+                && crate::bridge::vram_guard::is_frame_age_stale(frame, e.last_use, 601)
+            {
                 e.clear_deferred(frame);
             }
         }

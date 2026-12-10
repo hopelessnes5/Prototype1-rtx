@@ -957,7 +957,9 @@ pub unsafe fn trim_stale_facade_glow(current_frame: u32, max_idle_frames: u32) -
     let mut freed = 0u32;
     for idx in 0..FACADE_CACHE_SIZE {
         if !state.cache[idx].result.is_null()
-            && current_frame.wrapping_sub(state.cache[idx].used) >= max_idle_frames
+            && crate::bridge::vram_guard::is_frame_age_stale(
+                current_frame, state.cache[idx].used, max_idle_frames,
+            )
         {
             state.unlink(idx);
             state.cache[idx].clear_deferred(current_frame);

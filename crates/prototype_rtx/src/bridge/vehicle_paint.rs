@@ -271,7 +271,9 @@ pub unsafe fn trim_stale_vehicle_paint(current_frame: u32, max_idle_frames: u32)
     let mut state = STATE.write();
     let mut freed = 0u32;
     for e in &mut state.cache {
-        if !e.result.is_null() && current_frame.wrapping_sub(e.used) >= max_idle_frames {
+        if !e.result.is_null()
+            && crate::bridge::vram_guard::is_frame_age_stale(current_frame, e.used, max_idle_frames)
+        {
             e.clear_deferred(current_frame);
             freed += 1;
         }
