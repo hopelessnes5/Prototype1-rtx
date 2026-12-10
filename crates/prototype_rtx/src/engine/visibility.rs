@@ -1098,11 +1098,16 @@ unsafe fn run_smart360_task(
     let count = info.count;
     let words = ((count + 31) / 32) as usize;
 
+    // SEH skips Rust destructors inside its callback. Keep the lock and temporary masks here.
+    let mut rt = SMART360_RUNTIME.write();
+    let slot_idx = rt.slots.iter().position(|s| !s.in_use);
+    let temp_words = if slot_idx.is_some() { 0 } else { words };
+    let mut native_copy = vec![0u32; temp_words];
+    let mut extra_tmp = vec![0u32; temp_words];
     let eval_res = seh_try(|| {
         let output_slice = std::slice::from_raw_parts_mut(output_ptr, words);
         let bounds_slice = std::slice::from_raw_parts(bounds_ptr, (count as usize) * 6);
 
-        let mut rt = SMART360_RUNTIME.write();
         // When the task requests a non-zero native min_size filter, run the engine's exact
         // native plane_count=0 pass into a reusable scratch mask so Smart 360° never revives
         // sub-min_size micro-candidates.
@@ -1118,7 +1123,6 @@ unsafe fn run_smart360_task(
             orig(size_copy.0.as_mut_ptr().cast(), context);
         }
 
-        let slot_idx = rt.slots.iter().position(|s| !s.in_use);
         let (stats, claimed_slot) = if let Some(idx) = slot_idx {
             let Smart360Runtime {
                 history,
@@ -1169,8 +1173,7 @@ unsafe fn run_smart360_task(
             } else {
                 std::slice::from_raw_parts(input_ptr, words)
             };
-            let native_copy = output_slice.to_vec();
-            let mut extra_tmp = vec![0u32; words];
+            native_copy.copy_from_slice(output_slice);
             let stats = evaluate_smart360_candidates(
                 active_slice,
                 &native_copy,
@@ -1189,6 +1192,10 @@ unsafe fn run_smart360_task(
         };
         (stats, claimed_slot)
     });
+    if eval_res.is_err() {
+        rt.history.invalidate();
+    }
+    drop(rt);
 
     QueryPerformanceCounter(&mut t1);
     let freq = CLOCK_FREQUENCY.load(Ordering::Relaxed);
@@ -1222,6 +1229,67 @@ unsafe fn run_smart360_task(
     }
 }
 
+unsafe fn write_full_visibility_mask(
+    copy: &mut TaskCopy,
+    info: &FullTask,
+    context: *mut c_void,
+    orig: TestVisibilityFn,
+) -> Result<bool, ()> {
+    let input = *(copy.0.as_ptr().add(0x08) as *const *const u32);
+    let bytes = ((info.count + 31) / 32) as usize * std::mem::size_of::<u32>();
+    let min_size = *(copy.0.as_ptr().add(0xac) as *const f32);
+    if min_size == 0.0
+        && (input as usize).abs_diff(info.output) >= bytes
+        && seh_try(|| copy_visibility_candidates(input, info.output as *mut u32, info.count))
+            .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+
+    // The native zero-plane pass overwrites the mask, including after a partial copy.
+    seh_try(|| orig(copy.0.as_mut_ptr().cast(), context)).map(|()| false)
+}
+
+#[cfg(test)]
+mod full_visibility_mask_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+
+    unsafe extern "C" fn faulting_native(_task: *mut c_void, context: *mut c_void) {
+        *context.cast::<u32>() += 1;
+        RaiseException(0xe000_0001, 0, 0, std::ptr::null());
+    }
+
+    #[test]
+    fn copies_the_mask_or_calls_native_once() {
+        let input = [u32::MAX; 2];
+        let mut output = [0u32; 2];
+        let mut copy = TaskCopy([0u8; 0xb0]);
+        let mut info = FullTask::EMPTY;
+        info.count = 33;
+        info.output = output.as_mut_ptr() as usize;
+        let mut calls = 0u32;
+        let context = (&mut calls as *mut u32).cast();
+        unsafe {
+            *copy.0.as_mut_ptr().add(0x08).cast::<*const u32>() = input.as_ptr();
+            assert_eq!(
+                write_full_visibility_mask(&mut copy, &info, context, faulting_native),
+                Ok(true)
+            );
+            assert_eq!(output, [u32::MAX, 1]);
+            assert_eq!(calls, 0);
+
+            // Overlapping masks take the native path. Its exception must not lead to a retry.
+            *copy.0.as_mut_ptr().add(0x08).cast::<*const u32>() = output.as_ptr();
+            assert_eq!(
+                write_full_visibility_mask(&mut copy, &info, context, faulting_native),
+                Err(())
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+}
+
 unsafe extern "C" fn visibility_hook(task: *mut c_void, context: *mut c_void) {
     let orig: TestVisibilityFn = std::mem::transmute(ORIG_VISIBILITY.load(Ordering::Acquire));
     let mode = MODE.load(Ordering::Relaxed);
@@ -1230,19 +1298,16 @@ unsafe extern "C" fn visibility_hook(task: *mut c_void, context: *mut c_void) {
         let mut copy = TaskCopy([0u8; 0xb0]);
         let mut info = FullTask::EMPTY;
         if prepare_full_task(task, &mut copy.0, &mut info, true) {
-            let input = *(copy.0.as_ptr().add(0x08) as *const *const u32);
-            let src = input as usize;
-            let dst = info.output;
-            let bytes = ((info.count + 31) / 32) as usize * std::mem::size_of::<u32>();
-            let min_size = *(copy.0.as_ptr().add(0xac) as *const f32);
-            let dist = if src > dst { src - dst } else { dst - src };
-            if min_size == 0.0
-                && dist >= bytes
-                && copy_visibility_candidates(input, dst as *mut u32, info.count)
-            {
-                FULL_MASK_COPIES.fetch_add(1, Ordering::Relaxed);
-            } else {
-                orig(copy.0.as_mut_ptr().cast(), context);
+            match write_full_visibility_mask(&mut copy, &info, context, orig) {
+                Ok(true) => {
+                    FULL_MASK_COPIES.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    FAULTS.fetch_add(1, Ordering::Relaxed);
+                    MODE.store(0, Ordering::Relaxed);
+                    return;
+                }
             }
             remember_full_task(info);
             FULL_CALLS.fetch_add(1, Ordering::Relaxed);
