@@ -142,20 +142,24 @@ pub fn update_api_lights(in_world: bool) {
 
     if !ensure_connected() {
         SUPPRESS_NATIVE_ADDITIVE.store(false, Ordering::Relaxed);
+        retire_failed_lights();
         return;
     }
     let caps = capabilities();
     if !(caps.create_light && caps.destroy_light && caps.draw_light_instance) {
         SUPPRESS_NATIVE_ADDITIVE.store(false, Ordering::Relaxed);
+        retire_failed_lights();
         return;
     }
 
     let Some((eye, fwd)) = current_main_camera_eye_forward() else {
         SUPPRESS_NATIVE_ADDITIVE.store(false, Ordering::Relaxed);
+        retire_failed_lights();
         return;
     };
     let Some(snap) = snap_opt else {
         SUPPRESS_NATIVE_ADDITIVE.store(false, Ordering::Relaxed);
+        retire_failed_lights();
         return;
     };
 
@@ -179,14 +183,12 @@ pub fn update_api_lights(in_world: bool) {
             |h| {
                 let _ = destroy_light(h);
             },
-            |h| {
-                let _ = draw_light_instance(h);
-            },
+            draw_light_instance,
         )
     });
 
     SUPPRESS_NATIVE_ADDITIVE.store(
-        cfg.lights_suppress_native_point_pass && step.active_drawn > 0,
+        cfg.lights_suppress_native_point_pass && step.can_suppress_native_pass(),
         Ordering::Relaxed,
     );
 
@@ -199,6 +201,14 @@ pub fn update_api_lights(in_world: bool) {
         step.destroyed,
         budget.rear_kept,
     );
+}
+
+fn retire_failed_lights() {
+    with_lights_state(|st| {
+        st.cache.retire_failed(|h| {
+            let _ = destroy_light(h);
+        });
+    });
 }
 
 pub fn reset_api_lights() {

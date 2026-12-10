@@ -457,16 +457,24 @@ struct CachedLightEntry<H: Copy> {
     api_hash: u64,
     params: ConvertedApiLight,
     last_seen_frame: u32,
+    draw_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LightCacheStepStats {
     pub active_drawn: u32,
+    pub submit_failures: u32,
     pub cache_hits: u32,
     pub created: u32,
     pub recreated: u32,
     pub destroyed: u32,
     pub total_cached: u32,
+}
+
+impl LightCacheStepStats {
+    pub fn can_suppress_native_pass(self) -> bool {
+        self.active_drawn != 0 && self.submit_failures == 0
+    }
 }
 
 /// Manages persistent `remixapi_LightHandle` lifecycle across frames.
@@ -514,7 +522,7 @@ impl<H: Copy> LightHandleCache<H> {
     where
         FC: FnMut(u64, &ConvertedApiLight) -> Option<H>,
         FD: FnMut(H),
-        FI: FnMut(H),
+        FI: FnMut(H) -> bool,
     {
         self.frame = self.frame.wrapping_add(1);
         let cur_frame = self.frame;
@@ -522,71 +530,77 @@ impl<H: Copy> LightHandleCache<H> {
 
         for light in desired {
             if let Some(entry) = self.entries.get_mut(&light.stable_id) {
-                entry.last_seen_frame = cur_frame;
-                if !light_params_dirty(&entry.params, light) {
-                    draw_fn(entry.handle);
-                    stats.cache_hits += 1;
-                    stats.active_drawn += 1;
-                } else {
-                    // Dirty light: destroy old handle and recreate with bumped generation hash
-                    // (avoiding same-frame Destroy+Create hash collision on 32-bit bridge).
-                    let old_handle = entry.handle;
-                    let next_gen = entry.generation.wrapping_add(1);
-                    let mut updated = *light;
-                    updated.is_dynamic = true;
-                    let next_hash = make_api_light_hash(light.stable_id, next_gen);
-                    destroy_fn(old_handle);
-                    stats.destroyed += 1;
-                    if let Some(new_handle) = create_fn(next_hash, &updated) {
-                        entry.handle = new_handle;
-                        entry.generation = next_gen;
-                        entry.api_hash = next_hash;
-                        entry.params = updated;
-                        draw_fn(new_handle);
-                        stats.created += 1;
-                        stats.recreated += 1;
-                        stats.active_drawn += 1;
-                    } else {
-                        self.entries.remove(&light.stable_id);
-                    }
+                if entry.last_seen_frame == cur_frame {
+                    continue;
                 }
-            } else {
-                let api_hash = make_api_light_hash(light.stable_id, 0);
-                if let Some(handle) = create_fn(api_hash, light) {
-                    draw_fn(handle);
-                    self.entries.insert(
-                        light.stable_id,
-                        CachedLightEntry {
-                            handle,
-                            generation: 0,
-                            api_hash,
-                            params: *light,
-                            last_seen_frame: cur_frame,
-                        },
-                    );
-                    stats.created += 1;
-                    stats.active_drawn += 1;
+                if !entry.draw_failed && !light_params_dirty(&entry.params, light) {
+                    entry.last_seen_frame = cur_frame;
+                    entry.draw_failed = !draw_fn(entry.handle);
+                    stats.cache_hits += 1;
+                    stats.active_drawn += u32::from(!entry.draw_failed);
+                    stats.submit_failures += u32::from(entry.draw_failed);
+                    continue;
                 }
             }
+
+            let mut params = *light;
+            let replaced = self.entries.remove(&light.stable_id);
+            let generation = match replaced {
+                Some(old) => {
+                    destroy_fn(old.handle);
+                    stats.destroyed += 1;
+                    params.is_dynamic |= old.params.is_dynamic || light_params_dirty(&old.params, light);
+                    old.generation.wrapping_add(1)
+                }
+                None => cur_frame as u16,
+            };
+            let api_hash = make_api_light_hash(light.stable_id, generation);
+            let Some(handle) = create_fn(api_hash, &params) else {
+                stats.submit_failures += 1;
+                continue;
+            };
+            let draw_failed = !draw_fn(handle);
+            // Keep a failed handle only until the next frame. Destroying a just-created
+            // handle here would queue both operations for the same hash in this Present.
+            self.entries.insert(
+                light.stable_id,
+                CachedLightEntry {
+                    handle,
+                    generation,
+                    api_hash,
+                    params,
+                    last_seen_frame: cur_frame,
+                    draw_failed,
+                },
+            );
+            stats.created += 1;
+            stats.recreated += u32::from(replaced.is_some());
+            stats.active_drawn += u32::from(!draw_failed);
+            stats.submit_failures += u32::from(draw_failed);
         }
 
-        // Destroy lights absent longer than grace window.
         let grace = self.expire_grace_frames;
-        let mut stale_ids = Vec::<u64>::new();
-        for (&id, entry) in &self.entries {
-            if cur_frame.wrapping_sub(entry.last_seen_frame) > grace {
-                stale_ids.push(id);
-            }
-        }
-        for id in stale_ids {
-            if let Some(entry) = self.entries.remove(&id) {
+        self.entries.retain(|_, entry| {
+            let age = cur_frame.wrapping_sub(entry.last_seen_frame);
+            let retire = age > grace || (age != 0 && entry.draw_failed);
+            if retire {
                 destroy_fn(entry.handle);
                 stats.destroyed += 1;
             }
-        }
+            !retire
+        });
 
         stats.total_cached = self.entries.len() as u32;
         stats
+    }
+
+    pub fn retire_failed<FD: FnMut(H)>(&mut self, mut destroy_fn: FD) {
+        self.entries.retain(|_, entry| {
+            if entry.draw_failed {
+                destroy_fn(entry.handle);
+            }
+            !entry.draw_failed
+        });
     }
 
     pub fn clear_all<FD: FnMut(H)>(&mut self, mut destroy_fn: FD) -> u32 {

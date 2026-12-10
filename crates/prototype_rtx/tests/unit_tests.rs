@@ -2725,7 +2725,10 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
             Some(out)
         },
         |old| destroyed_handles.push(old),
-        |dh| drawn_handles.push(dh),
+        |dh| {
+            drawn_handles.push(dh);
+            true
+        },
     );
     assert_eq!(s1.created, 4);
     assert_eq!(s1.cache_hits, 0);
@@ -2742,7 +2745,10 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
             Some(out)
         },
         |old| destroyed_handles.push(old),
-        |dh| drawn_handles.push(dh),
+        |dh| {
+            drawn_handles.push(dh);
+            true
+        },
     );
     assert_eq!(s2.created, 0);
     assert_eq!(s2.destroyed, 0);
@@ -2763,7 +2769,10 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
             Some(out)
         },
         |old| destroyed_handles.push(old),
-        |dh| drawn_handles.push(dh),
+        |dh| {
+            drawn_handles.push(dh);
+            true
+        },
     );
     let hash_after = cache.entry_api_hash(moved_id).unwrap();
     assert_eq!(s3.recreated, 1);
@@ -2771,13 +2780,13 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
     assert_eq!(s3.destroyed, 1);
     assert_eq!(s3.cache_hits, 3);
     assert_ne!(hash_before, hash_after, "Recreated light must bump hash generation");
-    assert_eq!(hash_after, make_api_light_hash(moved_id, 1));
+    assert_eq!(hash_after, make_api_light_hash(moved_id, 2));
 
     // Frame 4 + 5: drop light[3]; grace=1 holds it 1 frame, then destroys it on frame 5.
     let subset = &moved_lights[..3];
-    let s4 = cache.sync(subset, |_, _| Some(99), |old| destroyed_handles.push(old), |_| {});
+    let s4 = cache.sync(subset, |_, _| Some(99), |old| destroyed_handles.push(old), |_| true);
     assert_eq!(s4.destroyed, 0);
-    let s5 = cache.sync(subset, |_, _| Some(99), |old| destroyed_handles.push(old), |_| {});
+    let s5 = cache.sync(subset, |_, _| Some(99), |old| destroyed_handles.push(old), |_| true);
     assert_eq!(s5.destroyed, 1);
     assert_eq!(cache.len(), 3);
 
@@ -2785,6 +2794,71 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
     let cleared = cache.clear_all(|old| destroyed_handles.push(old));
     assert_eq!(cleared, 3);
     assert!(cache.is_empty());
+}
+
+#[test]
+fn api_light_draw_failure_keeps_native_pass_and_retires_the_handle_next_frame() {
+    use prototype_rtx::policy::api_lights_policy::ConvertedApiLight;
+
+    let light = ConvertedApiLight {
+        stable_id: 1,
+        is_spot: false,
+        is_dynamic: false,
+        is_rear: false,
+        position: [0.0; 3],
+        radius: 1.0,
+        radiance: [1.0; 3],
+        direction: [0.0, 0.0, 1.0],
+        cone_angle_deg: 0.0,
+        cone_softness: 0.0,
+        focus_exponent: 0.0,
+        volumetric_scale: 0.0,
+        priority_score: 1.0,
+    };
+    let other = ConvertedApiLight { stable_id: 2, ..light };
+    let desired = [light, other];
+    let mut cache = LightHandleCache::new(2);
+    let mut destroyed = Vec::new();
+    let first = cache.sync(
+        &desired,
+        |hash, _| Some(hash),
+        |handle| destroyed.push(handle),
+        |handle| handle == make_api_light_hash(other.stable_id, 1),
+    );
+    let failed_hash = cache.entry_api_hash(light.stable_id).unwrap();
+    assert_eq!(first.active_drawn, 1);
+    assert_eq!(first.submit_failures, 1);
+    assert!(!first.can_suppress_native_pass());
+    assert!(destroyed.is_empty());
+
+    let recovered = cache.sync(
+        &desired,
+        |hash, _| Some(hash),
+        |handle| destroyed.push(handle),
+        |handle| handle != failed_hash,
+    );
+    assert_eq!(destroyed, [failed_hash]);
+    assert_eq!(recovered.active_drawn, 2);
+    assert_eq!(recovered.recreated, 1);
+    assert!(recovered.can_suppress_native_pass());
+
+    let reused_hash = cache.entry_api_hash(other.stable_id).unwrap();
+    let reused = cache.sync(
+        &desired,
+        |_, _| panic!("unchanged lights must be reused"),
+        |handle| destroyed.push(handle),
+        |handle| handle != reused_hash,
+    );
+    assert_eq!(reused.active_drawn, 1);
+    assert!(!reused.can_suppress_native_pass());
+    cache.retire_failed(|handle| destroyed.push(handle));
+    assert_eq!(destroyed, [failed_hash, reused_hash]);
+    assert!(cache.entry_api_hash(other.stable_id).is_none());
+
+    let create_failed = cache.sync(&desired, |_, _| None, |_| {}, |_| true);
+    assert_eq!(create_failed.active_drawn, 1);
+    assert_eq!(create_failed.submit_failures, 1);
+    assert!(!create_failed.can_suppress_native_pass());
 }
 
 // ============================================================================
