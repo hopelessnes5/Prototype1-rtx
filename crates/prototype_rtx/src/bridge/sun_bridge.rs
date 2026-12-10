@@ -7,7 +7,7 @@ use crate::ffi::d3d9::{
 };
 use crate::log_msg;
 use crate::math::sun_math::{recover_sky_sun, sky_sun_radiance, SunPose};
-use crate::policy::sky_reader_protocol::{is_original_sky, SkyReaderSnapshot};
+use crate::policy::sky_reader_protocol::{verified_sky_mode, SkyReaderSnapshot};
 use crate::sync::SrwLock;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -282,34 +282,41 @@ pub unsafe fn observe_sky_sun(device: *mut IDirect3DDevice9, ps: u64, vs: u64) {
     });
 }
 
+fn should_disable_fallback(state: &SunState, mode: Option<i32>) -> bool {
+    if !state.enabled {
+        return state.owns_fallback;
+    }
+    mode.is_some_and(|mode| mode > 0)
+        && (state.owns_fallback || (state.enable_fallback && !state.have_sent))
+}
+
 pub fn update_sun_bridge() {
     with_sun_state(|state| unsafe {
         let now = GetTickCount();
         let mut sky = SkyReaderSnapshot::default();
         let read = state.enabled && read_remix_sky_mode(&mut sky);
-        let mode = if read && sky.status == 1 {
-            sky.sky_mode
+        let mode = if read {
+            verified_sky_mode(sky, GetTickCount())
         } else {
-            -1
+            None
         };
-        if mode >= 0 {
+        if let Some(mode) = mode {
             LIVE_SKY_MODE.store(mode, Ordering::Relaxed);
         }
-        if mode != state.last_sky_mode {
+        let reported_mode = mode.unwrap_or(-1);
+        if reported_mode != state.last_sky_mode {
             log_msg!(
                 "[V19-SUN] runtime skyMode={} status={} (0 original; others stop sync)\n",
-                mode,
+                reported_mode,
                 sky.status
             );
-            state.last_sky_mode = mode;
+            state.last_sky_mode = reported_mode;
             state.have_sent = false;
         }
-        let original =
-            read && is_original_sky(sky.status, sky.sky_mode, GetTickCount().wrapping_sub(sky.tick));
-        if !state.enabled || !original {
+        if mode != Some(0) {
             // Disable only the plugin-controlled fallback; never touch Numos sun,
             // time cycle, sky mode or radiance on this path.
-            if state.owns_fallback || (state.enable_fallback && mode > 0 && !state.have_sent) {
+            if should_disable_fallback(state, mode) {
                 if initialize_api(state) && set_config_variable("rtx.fallbackLightMode", "0") {
                     state.owns_fallback = false;
                     state.have_sent = true;
@@ -394,4 +401,41 @@ pub fn reset_sun_observation() {
         state.stale_reported = false;
     });
     publish_live_sun(None, [0.0; 3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::sky_reader_protocol::SKY_READER_MAGIC;
+
+    #[test]
+    fn unknown_sky_mode_holds_fallback_until_verified_mode_returns() {
+        let mut state = SunState::new();
+        state.owns_fallback = true;
+        let mut sky = SkyReaderSnapshot {
+            magic: SKY_READER_MAGIC,
+            tick: 100,
+            status: 1,
+            sky_mode: 0,
+            server_pid: 42,
+        };
+
+        let unknown = verified_sky_mode(sky, 16_000);
+        assert_eq!(unknown, None);
+        assert!(!should_disable_fallback(&state, unknown));
+
+        sky.tick = 16_001;
+        let original = verified_sky_mode(sky, 16_001);
+        assert_eq!(original, Some(0));
+        assert!(!should_disable_fallback(&state, original));
+
+        sky.sky_mode = 1;
+        sky.status = 4;
+        assert!(!should_disable_fallback(&state, verified_sky_mode(sky, 16_001)));
+        sky.status = 1;
+        assert!(should_disable_fallback(&state, verified_sky_mode(sky, 16_001)));
+
+        state.enabled = false;
+        assert!(should_disable_fallback(&state, None));
+    }
 }

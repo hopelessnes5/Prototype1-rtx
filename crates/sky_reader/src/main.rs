@@ -33,6 +33,16 @@ use windows_sys::Win32::System::Threading::{
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const SKY_READER_MAGIC: u32 = 0x1953_5950;
+const SKY_READER_LIFETIME_SUFFIX: &str = "_lifetime";
+const SKY_READER_STOP: i32 = -1;
+
+fn client_stopped(process_lifetime: bool, client_tick: i32, now: u32) -> bool {
+    if process_lifetime {
+        client_tick == SKY_READER_STOP
+    } else {
+        now.wrapping_sub(client_tick as u32) > 15_000
+    }
+}
 
 // Verified Remix Plus v1 runtime (`.trex/d3d9.dll`)
 const RUNTIME_V1_SHA256: &str =
@@ -483,6 +493,7 @@ fn run() -> u8 {
     if game_pid == 0 || !args[2].starts_with("Local\\PrototypeRtxSun") {
         return 2;
     }
+    let process_lifetime = args[2].ends_with(SKY_READER_LIFETIME_SUFFIX);
 
     let game = OwnedHandle::new(unsafe {
         OpenProcess(
@@ -542,8 +553,8 @@ fn run() -> u8 {
     unsafe {
         while WaitForSingleObject(game.0, 200) == WAIT_TIMEOUT {
             let now = GetTickCount();
-            let client_tick = (*state).client_tick.load(Ordering::SeqCst) as u32;
-            if now.wrapping_sub(client_tick) > 15000 {
+            let client_tick = (*state).client_tick.load(Ordering::SeqCst);
+            if client_stopped(process_lifetime, client_tick, now) {
                 break;
             }
             if server.is_valid() && WaitForSingleObject(server.0, 0) != WAIT_TIMEOUT {
@@ -652,6 +663,14 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[test]
+    fn process_lifetime_reader_survives_long_pauses_and_accepts_shutdown() {
+        assert!(!client_stopped(true, 100, 90_000));
+        assert!(client_stopped(true, SKY_READER_STOP, 90_000));
+        assert!(!client_stopped(false, 100, 15_100));
+        assert!(client_stopped(false, 100, 15_101));
+    }
 
     #[test]
     fn read_mode_and_runtime_checks() {

@@ -1,9 +1,10 @@
 use crate::log_msg;
 use crate::policy::sky_reader_protocol::{
-    SkyReaderSnapshot, SkyReaderState, SKY_READER_MAGIC,
+    can_start_sky_reader, SkyReaderSnapshot, SkyReaderState, SKY_READER_LIFETIME_SUFFIX,
+    SKY_READER_MAGIC, SKY_READER_STOP,
 };
-use crate::sync::SrwLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
@@ -23,8 +24,7 @@ struct SkyClientState {
     mapping: HANDLE,
     child: HANDLE,
     shared: *mut SkyReaderState,
-    last_start: u32,
-    attempts: u32,
+    last_start: Option<u32>,
 }
 
 unsafe impl Send for SkyClientState {}
@@ -35,18 +35,23 @@ impl SkyClientState {
             mapping: std::ptr::null_mut(),
             child: std::ptr::null_mut(),
             shared: std::ptr::null_mut(),
-            last_start: 0,
-            attempts: 0,
+            last_start: None,
         }
     }
 }
 
-static STATE: SrwLock<SkyClientState> = SrwLock::new(SkyClientState::new());
+static STATE: Mutex<SkyClientState> = Mutex::new(SkyClientState::new());
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
-unsafe fn start(state: &mut SkyClientState) -> bool {
-    if !state.child.is_null() && WaitForSingleObject(state.child, 0) == WAIT_TIMEOUT {
-        return true;
+fn heartbeat_tick(now: u32) -> i32 {
+    if now as i32 == SKY_READER_STOP {
+        now.wrapping_sub(1) as i32
+    } else {
+        now as i32
     }
+}
+
+unsafe fn release_resources(state: &mut SkyClientState) {
     if !state.child.is_null() {
         CloseHandle(state.child);
         state.child = std::ptr::null_mut();
@@ -61,12 +66,33 @@ unsafe fn start(state: &mut SkyClientState) -> bool {
         CloseHandle(state.mapping);
         state.mapping = std::ptr::null_mut();
     }
+}
+
+pub(crate) fn shutdown_sky_reader() {
+    STOPPED.store(true, Ordering::SeqCst);
+    // Explicit DLL unload runs under the loader lock. An in-flight read releases
+    // its own resources after dropping the guard if it races this try_lock.
+    let Ok(mut state) = STATE.try_lock() else {
+        return;
+    };
+    unsafe {
+        if !state.shared.is_null() {
+            (*state.shared).client_tick.store(SKY_READER_STOP, Ordering::SeqCst);
+        }
+        release_resources(&mut state);
+    }
+}
+
+unsafe fn start(state: &mut SkyClientState) -> bool {
+    if !state.child.is_null() && WaitForSingleObject(state.child, 0) == WAIT_TIMEOUT {
+        return true;
+    }
+    release_resources(state);
     let now = GetTickCount();
-    if state.attempts >= 4 || (state.attempts != 0 && now.wrapping_sub(state.last_start) < 5000) {
+    if !can_start_sky_reader(state.last_start, now) {
         return false;
     }
-    state.last_start = now;
-    state.attempts += 1;
+    state.last_start = Some(now);
 
     let mut executable = vec![0u16; 32768];
     let length = GetModuleFileNameW(
@@ -85,7 +111,7 @@ unsafe fn start(state: &mut SkyClientState) -> bool {
     let helper_wide: Vec<u16> = helper.encode_utf16().chain(std::iter::once(0)).collect();
 
     let pid = GetCurrentProcessId();
-    let map_name = format!("Local\\PrototypeRtxSun_{}_{}", pid, now);
+    let map_name = format!("Local\\PrototypeRtxSun_{pid}_{now}{SKY_READER_LIFETIME_SUFFIX}");
     let map_name_wide: Vec<u16> = map_name.encode_utf16().chain(std::iter::once(0)).collect();
 
     state.mapping = CreateFileMappingW(
@@ -112,7 +138,7 @@ unsafe fn start(state: &mut SkyClientState) -> bool {
     state.shared = view.Value as *mut SkyReaderState;
     std::ptr::write_bytes(state.shared, 0, 1);
     (*state.shared).magic = SKY_READER_MAGIC;
-    (*state.shared).client_tick.store(now as i32, Ordering::SeqCst);
+    (*state.shared).client_tick.store(heartbeat_tick(now), Ordering::SeqCst);
     (*state.shared).sky_mode = -1;
 
     let command = format!("\"{}\" {} \"{}\"", helper, pid, map_name);
@@ -137,7 +163,7 @@ unsafe fn start(state: &mut SkyClientState) -> bool {
     ) == 0
     {
         log_msg!(
-            "[V19-SUN] Sky reader unavailable error={}; sync stays off\n",
+            "[V19-SUN] Sky reader unavailable error={}; will retry\n",
             GetLastError()
         );
         return false;
@@ -152,15 +178,29 @@ unsafe fn start(state: &mut SkyClientState) -> bool {
 }
 
 pub fn read_remix_sky_mode(result: &mut SkyReaderSnapshot) -> bool {
-    let mut state = STATE.write();
+    if STOPPED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let read = {
+        let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
+        !STOPPED.load(Ordering::SeqCst) && unsafe { read_snapshot(&mut state, result) }
+    };
+    if STOPPED.load(Ordering::SeqCst) {
+        shutdown_sky_reader();
+        return false;
+    }
+    read
+}
+
+unsafe fn read_snapshot(state: &mut SkyClientState, result: &mut SkyReaderSnapshot) -> bool {
     unsafe {
-        if !start(&mut state) || state.shared.is_null() {
+        if !start(state) || state.shared.is_null() {
             return false;
         }
         let shared = &*state.shared;
         shared
             .client_tick
-            .swap(GetTickCount() as i32, Ordering::SeqCst);
+            .store(heartbeat_tick(GetTickCount()), Ordering::SeqCst);
         for _ in 0..3 {
             let sequence = shared.sequence.load(Ordering::SeqCst);
             if (sequence & 1) != 0 {
