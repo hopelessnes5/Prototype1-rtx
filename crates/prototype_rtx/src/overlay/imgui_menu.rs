@@ -68,7 +68,10 @@ use crate::overlay::ttf_font::{TtfFontAtlas, DEFAULT_FONT_PIXEL_HEIGHT};
 use crate::policy::ini_codec::{update_ini_text, IniSettingsBundle};
 use crate::sync::SrwLock;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_F10, VK_INSERT, VK_MENU,
@@ -425,6 +428,7 @@ struct OverlayState {
     drag_off_y: f32,
     active_slider_id: u32,
     status_msg: String,
+    hotkeys_need_resync: bool,
     hotkey_prev_ins: bool,
     hotkey_prev_f10: bool,
     state_block: *mut IDirect3DStateBlock9,
@@ -449,6 +453,7 @@ impl OverlayState {
             drag_off_y: 0.0,
             active_slider_id: 0,
             status_msg: String::from("Готово • Insert / F10: меню • F9: перезагрузка INI"),
+            hotkeys_need_resync: false,
             hotkey_prev_ins: false,
             hotkey_prev_f10: false,
             state_block: std::ptr::null_mut(),
@@ -871,14 +876,77 @@ fn apply_settings_bundle(b: &IniSettingsBundle) {
     set_query_throttle_enabled(b.throttle_query_get_data);
 }
 
+fn save_ini(path: &Path, settings: &IniSettingsBundle) -> io::Result<()> {
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(metadata_error) => return Err(metadata_error),
+            Ok(_) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
+    let (bom, existing) = match existing.strip_prefix('\u{feff}') {
+        Some(text) => ("\u{feff}", text),
+        None => ("", existing.as_str()),
+    };
+    let updated = update_ini_text(existing, settings);
+
+    static NEXT_TEMP_ID: AtomicU32 = AtomicU32::new(0);
+    let (temp_path, mut temp) = loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = path.with_extension(format!("ini.{}.{id}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => break (temp_path, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = temp
+        .write_all(bom.as_bytes())
+        .and_then(|()| temp.write_all(updated.as_bytes()))
+        .and_then(|()| temp.sync_all());
+    drop(temp);
+    let result = written.and_then(|()| fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod ini_save_safety_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_text_is_preserved_and_utf8_bom_survives() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target")
+            .join(format!("ini-save-test-{}-{}.ini", std::process::id(), unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let invalid = b"[User]\ncomment=\xff\n";
+        file.write_all(invalid).unwrap();
+        drop(file);
+        assert!(save_ini(&path, &IniSettingsBundle::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+        fs::write(&path, b"\xef\xbb\xbf[User]\nkeep=value\n").unwrap();
+        save_ini(&path, &IniSettingsBundle::default()).unwrap();
+        let result = fs::read(&path).unwrap();
+        assert!(result.starts_with(b"\xef\xbb\xbf"));
+        assert!(String::from_utf8(result).unwrap().contains("keep=value"));
+        fs::remove_file(path).unwrap();
+    }
+}
+
 fn save_current_to_ini() -> String {
     let path = texture_bridge_ini_path();
     if path.is_empty() {
         return String::from("INI path unavailable");
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let updated = update_ini_text(&existing, &current_settings_bundle());
-    match std::fs::write(&path, updated.as_bytes()) {
+    match save_ini(Path::new(&path), &current_settings_bundle()) {
         Ok(()) => {
             log_msg!("[V60-UI] Saved settings to {}\n", path);
             String::from("Сохранено в prototype_rtx.ini")
@@ -890,36 +958,24 @@ fn save_current_to_ini() -> String {
     }
 }
 
-fn poll_fallback_hotkeys(st: &mut OverlayState) {
-    let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() {
-        return;
-    }
-    let mut fg_pid = 0u32;
-    let mut my_pid = 0u32;
+fn poll_fallback_hotkeys(st: &mut OverlayState) -> bool {
+    let mut foreground_pid = 0;
     unsafe {
-        GetWindowThreadProcessId(fg, &mut fg_pid);
-        if !hwnd.is_null() {
-            GetWindowThreadProcessId(hwnd, &mut my_pid);
-        }
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
     }
-    if my_pid != 0 && fg_pid != my_pid {
-        return;
+    if foreground_pid != std::process::id() {
+        st.hotkeys_need_resync = true;
+        return false;
     }
     let alt = (unsafe { GetAsyncKeyState(VK_MENU as i32) } as u16 & 0x8000) != 0;
-    if alt {
-        return;
-    }
     let ins_now = (unsafe { GetAsyncKeyState(VK_INSERT as i32) } as u16 & 0x8000) != 0;
     let f10_now = (unsafe { GetAsyncKeyState(VK_F10 as i32) } as u16 & 0x8000) != 0;
     let ins_edge = ins_now && !st.hotkey_prev_ins;
     let f10_edge = f10_now && !st.hotkey_prev_f10;
     st.hotkey_prev_ins = ins_now;
     st.hotkey_prev_f10 = f10_now;
-    if SUBCLASSED_HWND.load(Ordering::Acquire).is_null() && (ins_edge || f10_edge) {
-        toggle_menu();
-    }
+    let resync = std::mem::take(&mut st.hotkeys_need_resync);
+    !resync && !alt && (ins_edge || f10_edge)
 }
 
 fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool {
@@ -1516,10 +1572,10 @@ pub unsafe fn render_overlay_on_present(dev: *mut IDirect3DDevice9) {
     if dev.is_null() {
         return;
     }
+    if SUBCLASSED_HWND.load(Ordering::Acquire).is_null() && with_overlay(poll_fallback_hotkeys) {
+        toggle_menu();
+    }
     if !MENU_OPEN.load(Ordering::Relaxed) {
-        if SUBCLASSED_HWND.load(Ordering::Acquire).is_null() {
-            with_overlay(poll_fallback_hotkeys);
-        }
         return;
     }
 
