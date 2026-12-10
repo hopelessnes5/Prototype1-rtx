@@ -1,3 +1,5 @@
+> **Documentation status:** The v60.1 text below is a historical release description and may differ from the current working tree. Start with the [current documentation index](docs/INDEX.ru.md). The current sun bridge does not implement `SyncNumos`; the two INI samples differ. Source descriptions do not guarantee in-game behavior.
+
 <p align="center">
   <img src="docs/media/cover.png" alt="Prototype RTX Compatibility Mod" width="100%">
 </p>

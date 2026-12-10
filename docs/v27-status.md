@@ -1,3 +1,5 @@
+> Historical version-specific report; see the [current documentation index](INDEX.ru.md).
+
 # v27 — volume smoke and isolated bus material
 
 Prepared 2026-09-28. Gameplay result remains unverified.

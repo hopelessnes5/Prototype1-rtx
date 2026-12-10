@@ -1,3 +1,5 @@
+> Historical version-specific report; see the [current documentation index](INDEX.ru.md).
+
 # v28 — smoke colour source and atlas blend equation
 
 2026-09-28. Gameplay appearance remains unverified. The latest eight F8

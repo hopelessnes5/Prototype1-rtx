@@ -1,3 +1,5 @@
+> **Research reference:** observations and proposals below concern the binaries and tests discussed here. Compare with [current source-based documentation](INDEX.ru.md); the current implementation and runtime behavior may differ.
+
 # Prototype (2009) — Titanium / Pure3D Engine Reverse-Engineering & RTX Remix Notes
 
 This document summarizes verified binary layouts, render pipeline quirks, shader hashes, memory structures, and open technical challenges discovered while building **Prototype RTX Compatibility Mod (v60.1)** for **NVIDIA RTX Remix Plus 2.0+ (Remix API 1.0.0)**.

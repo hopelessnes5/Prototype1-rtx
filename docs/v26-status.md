@@ -1,3 +1,5 @@
+> Historical version-specific report; see the [current documentation index](INDEX.ru.md).
+
 # v26 — narrowly admit depth-disabled soft particles
 
 2026-09-27. User confirms v25 improved behaviour of visible particles but did

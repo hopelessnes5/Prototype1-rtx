@@ -1,4 +1,6 @@
 ﻿UPDATE 2026-09-26: black-material regression hotfix applied.
+> Historical version-specific report; see the [current documentation index](INDEX.ru.md).
+
 The v23 global vertex-color change caused a user-reported city-material regression.
 ignoreAllVertexColorBakedLighting is now True in both game configuration files.
 ASI is unchanged. Original particle colors still require an isolated solution.

@@ -1,3 +1,5 @@
+> Historical version-specific report; see the [current documentation index](INDEX.ru.md).
+
 # v25 — sprite output colour and bus evidence
 
 2026-09-27. The user reports no visual improvement in v24.1. The entire bus

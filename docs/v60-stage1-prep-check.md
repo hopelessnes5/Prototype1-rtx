@@ -1,3 +1,5 @@
+> Историческое исследование и план для конкретных версий runtime; предложения не означают реализации в текущем коде. См. [индекс](INDEX.ru.md).
+
 # Prototype RTX Compatibility — V60 Stage 1 Prep Recon
 
 Предварительный бинарный и проектный аудит перед переходом к Этапу 1 (`CreateMesh` + `CreateTexture` + `CreateMaterial` + `DrawInstance` через Remix API 1.0.0 в Remix Plus v2.0.0).

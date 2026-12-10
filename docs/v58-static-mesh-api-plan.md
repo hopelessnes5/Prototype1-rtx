@@ -1,3 +1,5 @@
+> Historical research and proposals for specific runtime binaries, not a statement of current implementation. See the [documentation index](INDEX.ru.md).
+
 # Prototype RTX Compatibility — V58 Phase 2 Technical Reconnaissance & ABI Audit
 
 > **Status:** Reconnaissance complete (V58 Phase 1 ships Camera/Cuts, Atmosphere/ColorGrade, and Direct Engine Lights; D3D9 world geometry rendering and `vertex_range_*` remain untouched in V58).
